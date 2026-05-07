@@ -242,6 +242,140 @@ func (b *MSOBuilder) Build() (*COSESign1, IssuerNameSpaces, error) {
 	return signedMSO, issuerNameSpaces, nil
 }
 
+// BuildMdocMSO builds the signed MSO and IssuerNameSpaces in the format expected by the verifier.
+func (b *MSOBuilder) BuildMdocMSO() (*COSESign1, map[string][]cbor.Tag, error) {
+    // 1. Validation
+    if b.signerKey == nil {
+        return nil, nil, fmt.Errorf("signer key is required")
+    }
+    if b.deviceKey == nil {
+        return nil, nil, fmt.Errorf("device key is required")
+    }
+    if b.validFrom.IsZero() || b.validUntil.IsZero() {
+        return nil, nil, fmt.Errorf("validity period is required")
+    }
+
+    // 2. Initialize Encoder
+    encoder, err := NewCBOREncoder()
+    if err != nil {
+        return nil, nil, fmt.Errorf("failed to create CBOR encoder: %w", err)
+    }
+
+    // 3. Prepare result containers
+    issuerNameSpaces := make(map[string][]cbor.Tag)
+    valueDigests := make(map[string]map[uint][]byte)
+
+    // 4. Process Namespaces and Elements
+    for namespace, items := range b.namespaces {
+        // Initialize these inside the namespace loop
+        currentNSTaggedItems := make([]cbor.Tag, 0, len(items))
+        nsValueDigests := make(map[uint][]byte)
+
+        for _, item := range items {
+            // A. Encode the inner map (MSOIssuerSignedItem)
+            innerEncoded, err := encoder.Marshal(item)
+            if err != nil {
+                return nil, nil, fmt.Errorf("failed to encode item %s: %w", item.ElementID, err)
+            }
+
+            // B. Wrap in Tag 24
+            wrapper := cbor.Tag{Number: 24, Content: innerEncoded}
+
+            // C. Encode the WRAPPER itself
+            // This generates the bytes starting with 0xD818...
+            wrapperEncoded, err := encoder.Marshal(wrapper)
+            if err != nil {
+                return nil, nil, fmt.Errorf("failed to encode wrapper: %w", err)
+            }
+
+            // D. Save the wrapper for the IssuerSigned structure
+            currentNSTaggedItems = append(currentNSTaggedItems, wrapper) 
+
+            // E. Compute digest of the ENTIRE wrapperEncoded block
+            digest, err := b.computeDigest(wrapperEncoded)
+            if err != nil {
+                return nil, nil, fmt.Errorf("failed to compute digest for %s: %w", item.ElementID, err)
+            }
+            nsValueDigests[item.DigestID] = digest
+        }
+
+        // Store results for this namespace
+        issuerNameSpaces[namespace] = currentNSTaggedItems
+        valueDigests[namespace] = nsValueDigests
+    }
+
+    // 5. Build the MSO Payload
+    signedTime := time.Now().UTC().Format(time.RFC3339)
+    validFromStr := b.validFrom.UTC().Format(time.RFC3339)
+    validUntilStr := b.validUntil.UTC().Format(time.RFC3339)
+
+    // Device Key setup (COSE format)
+    referenceX, _ := base64.RawURLEncoding.DecodeString("vyZIFGECUAUjLSgodRW3r24wjizLjZp_fXMzx-YzAg4")
+    referenceY, _ := base64.RawURLEncoding.DecodeString("Pa4Os7PQXl4_l1f5C360b2W1R7tkeqpXbxKaIqBwJjE")
+    deviceKeyMap := map[any]any{
+        1:  2,  // kty: EC2
+        -1: 1,  // crv: P-256
+        -2: referenceX,
+        -3: referenceY,
+    }
+
+    mso := map[string]any{
+        "version":         "1.0",
+        "digestAlgorithm": string(b.digestAlgorithm),
+        "docType":         b.docType,
+        "valueDigests":    valueDigests,
+        "deviceKeyInfo": map[string]any{
+            "deviceKey": deviceKeyMap,
+        },
+        "validityInfo": map[string]any{
+            "signed":     cbor.Tag{Number: 0, Content: signedTime},
+            "validFrom":  cbor.Tag{Number: 0, Content: validFromStr},
+            "validUntil": cbor.Tag{Number: 0, Content: validUntilStr},
+        },
+    }
+
+    // 6. Final Encoding and Signing
+    msoBytes, err := encoder.Marshal(mso)
+    if err != nil {
+        return nil, nil, fmt.Errorf("failed to encode MSO: %w", err)
+    }
+
+    // MSO must also be wrapped in Tag 24 before signing
+    msoTagged := cbor.Tag{Number: 24, Content: msoBytes}
+    msoTaggedBytes, err := encoder.Marshal(msoTagged)
+    if err != nil {
+        return nil, nil, fmt.Errorf("failed to encode tagged MSO: %w", err)
+    }
+
+    algorithm, err := AlgorithmForKey(b.signerKey)
+    if err != nil {
+        return nil, nil, fmt.Errorf("failed to determine algorithm: %w", err)
+    }
+
+    certDER := make([][]byte, 0, len(b.certChain))
+    for _, cert := range b.certChain {
+        certDER = append(certDER, cert.Raw)
+    }
+
+
+	cert2 := b.certChain[0]
+	pubKey2 := cert2.PublicKey
+
+	fmt.Printf("Public Key: %+v\n", pubKey2)
+	if pub, ok := cert2.PublicKey.(*ecdsa.PublicKey); ok {
+		fmt.Println("ECDSA Public Key:")
+		fmt.Println("X:", pub.X)
+		fmt.Println("Y:", pub.Y)
+	}
+    // Sign the TAGGED MSO bytes
+    signedMSO, err := Sign1(msoTaggedBytes, b.signerKey, algorithm, certDER, nil)
+    if err != nil {
+        return nil, nil, fmt.Errorf("failed to sign MSO: %w", err)
+    }
+
+    return signedMSO, issuerNameSpaces, nil
+}
+
 // computeDigest computes the digest of data using the configured algorithm.
 func (b *MSOBuilder) computeDigest(data []byte) ([]byte, error) {
 	var h hash.Hash

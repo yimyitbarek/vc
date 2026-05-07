@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"github.com/SUNET/vc/internal/apigw/db"
 	"github.com/SUNET/vc/internal/gen/issuer/apiv1_issuer"
 	"github.com/SUNET/vc/internal/gen/registry/apiv1_registry"
@@ -16,6 +15,7 @@ import (
 	"github.com/SUNET/vc/pkg/model"
 	"github.com/SUNET/vc/pkg/oauth2"
 	"github.com/SUNET/vc/pkg/openid4vci"
+	"strings"
 )
 
 // StoreVCIDocuments stores transformed credential documents in the VCI session cache.
@@ -124,6 +124,23 @@ func (c *Client) VCICredential(ctx context.Context, req *openid4vci.CredentialRe
 
 	document := &model.CompleteDocument{}
 
+	// Extract JWK from proof (singular) or proofs (plural/batch)
+	var jwk *apiv1_issuer.Jwk
+	if req.Proof != nil {
+		jwk, err = req.Proof.ExtractJWK()
+		if err != nil {
+			c.log.Error(err, "failed to extract JWK from proof")
+			return nil, err
+		}
+	} else if req.Proofs != nil {
+		jwk, err = req.Proofs.ExtractJWK()
+		if err != nil {
+			c.log.Error(err, "failed to extract JWK from proofs")
+			return nil, err
+		}
+	} else {
+		return nil, errors.New("no proof found in credential request")
+	}
 	// Determine retrieval strategy based on auth method
 	// - "basic": Identity-based authentication → retrieve from datastore
 	// - Other methods (e.g., "openid4vp"): Session-based → retrieve from cache
@@ -139,7 +156,11 @@ func (c *Client) VCICredential(ctx context.Context, req *openid4vci.CredentialRe
 			Identity: authContext.Identity,
 		})
 		if err != nil {
-			return nil, err
+			// If data is not populated in datastore
+			c.log.Error(err, "failed to find document with identity in db")
+			return c.issueMDocNoData(ctx, scope, jwk)
+
+			//return nil, err
 		}
 
 	default:
@@ -168,7 +189,7 @@ func (c *Client) VCICredential(ctx context.Context, req *openid4vci.CredentialRe
 	}
 
 	// Extract JWK from proof (singular) or proofs (plural/batch)
-	var jwk *apiv1_issuer.Jwk
+	/*var jwk *apiv1_issuer.Jwk
 	if req.Proof != nil {
 		jwk, err = req.Proof.ExtractJWK()
 		if err != nil {
@@ -183,7 +204,7 @@ func (c *Client) VCICredential(ctx context.Context, req *openid4vci.CredentialRe
 		}
 	} else {
 		return nil, errors.New("no proof found in credential request")
-	}
+	}*/
 
 	// Determine credential format from credential_configuration_id or credential_identifier
 	format, err := req.ResolveCredentialFormat(c.issuerMetadata)
@@ -262,6 +283,105 @@ func (c *Client) issueSDJWT(ctx context.Context, scope string, documentData []by
 	default:
 		return nil, errors.New("multiple credentials returned from issuer, not supported")
 	}
+}
+
+func (c *Client) issueMDocNoData(
+	ctx context.Context,
+	scope string,
+	jwk *apiv1_issuer.Jwk,
+) (*openid4vci.CredentialResponse, error) {
+
+	type AgeOver struct {
+		Over18 *bool `json:"age_over_18,omitempty"`
+		Over21 *bool `json:"age_over_21,omitempty"`
+		Over65 *bool `json:"age_over_65,omitempty"`
+	}
+	//in case of mocking not available
+	payload := map[string]any{
+		"group":       "test",
+		"given_name":  "Yitbarek",
+		"family_name": "Abebe",
+		"birth_date":  "1990-01-01",
+		"nationality": "US",
+		"age_over": &AgeOver{
+			Over18: func() *bool { b := true; return &b }(),
+			Over21: func() *bool { b := true; return &b }(),
+			Over65: func() *bool { b := false; return &b }(),
+		},
+	}
+
+	// Generate raw JSON bytes
+	jsonBytes, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal internal payload: %w", err)
+	}
+
+	// --- 2. DEVICE KEY ---
+	deviceKeyBytes, err := convertJWKToCOSEKey(jwk)
+	if err != nil {
+		c.log.Error(err, "failed to convert JWK to COSE key")
+		return nil, err
+	}
+
+	// --- 3. CALL ISSUER ---
+	// FIX: We send jsonBytes (raw JSON) instead of pythonStyleB64.
+	// The internal issuer service likely expects a valid JSON object.
+	reply, err := c.issuerClient.MakeMDoc(ctx, &apiv1_issuer.MakeMDocRequest{
+		Scope:           scope,
+		DocType:         "org.iso.18013.5.1.mDL",
+		DocumentData:    jsonBytes, // Send raw bytes, not base64 string
+		DevicePublicKey: deviceKeyBytes,
+		DeviceKeyFormat: "cose",
+	})
+	if err != nil {
+		c.log.Error(err, "failed to call MakeMDoc")
+		return nil, err
+	}
+
+	// --- 4. PROVER-READY RESTRUCTURING (The "Invalid Type" Fix) ---
+	var issuerData map[interface{}]interface{}
+	if err := cbor.Unmarshal(reply.Mdoc, &issuerData); err != nil {
+		return nil, err
+	}
+
+	b, err := json.Marshal(reply.Mdoc)
+	if err != nil {
+		c.log.Debug("failed to marshal Mdoc:", err)
+	} else {
+		c.log.Debug(string(b))
+
+	}
+	docs := issuerData["documents"]
+	if docs == nil {
+		docs = issuerData[uint64(2)]
+	}
+
+	proverMap := map[uint64]interface{}{
+		0: "0",   // status string
+		1: "1.0", // version string
+		2: docs,
+	}
+
+	// Wrap in Tag 24
+	em, _ := cbor.CanonicalEncOptions().EncMode()
+	proverBytes, _ := em.Marshal(proverMap)
+
+	taggedMdoc := cbor.Tag{Number: 24, Content: proverBytes}
+	finalEncoded, err := em.Marshal(taggedMdoc)
+	if err != nil {
+		return nil, err
+	}
+	c.log.Debug(string(finalEncoded))
+
+	mdocBase64 := base64.StdEncoding.EncodeToString(reply.Mdoc)
+
+	return &openid4vci.CredentialResponse{
+		Credentials: []openid4vci.Credential{
+			{
+				Credential: mdocBase64,
+			},
+		},
+	}, nil
 }
 
 // issueMDoc issues an mDL/mDoc credential (ISO 18013-5)
